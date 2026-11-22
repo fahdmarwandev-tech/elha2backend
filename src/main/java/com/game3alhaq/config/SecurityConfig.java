@@ -62,8 +62,6 @@ public class SecurityConfig {
             "/api/v1/halls",
             "/api/v1/blackouts/**",
             "/api/v1/blackouts",
-            "/api/v1/staff/**",
-            "/api/v1/staff",
             "/api/v1/bookings/availability/**",
             "/api/v1/bookings/availability",
             "/api/v1/bookings/code/**",
@@ -73,12 +71,7 @@ public class SecurityConfig {
 
     private static final String[] PUBLIC_POST_ENDPOINTS = {
             "/api/v1/bookings",
-            "/api/v1/bookings/upload-receipt",
-            "/api/v1/bookings/upload-receipt/**",
-            "/api/v1/bookings/*/receipt",
-            "/api/v1/bookings/code/*/receipt",
-            "/api/v1/bookings/**/receipt",
-            "/api/v1/payments/paypal/**"
+            "/api/v1/bookings/upload-receipt"
     };
 
     @Bean

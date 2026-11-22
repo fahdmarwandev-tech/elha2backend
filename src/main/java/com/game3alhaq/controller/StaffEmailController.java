@@ -20,6 +20,7 @@ public class StaffEmailController {
     private final StaffEmailService staffEmailService;
 
     @GetMapping
+    @PreAuthorize("hasRole('ADMIN')")
     public ResponseEntity<List<StaffEmailResponse>> getAllStaff() {
         return ResponseEntity.ok(staffEmailService.getAllStaffEmails());
     }

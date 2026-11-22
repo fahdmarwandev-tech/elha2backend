@@ -96,8 +96,9 @@ public class HallResponses {
     public static class HourSlotStatus {
         private Integer hour;
         private String formattedHour;
-        private String status; // AVAILABLE, BOOKED, BUFFER, BLACKOUT
-        private String bookingType; // "3aza" or "katbketab" when BOOKED/BUFFER
+        private String status; // AVAILABLE, PENDING, BOOKED, BUFFER, BLACKOUT
+        private String bookingStatus; // PENDING_APPROVAL, CONFIRMED, COMPLETED
+        private String bookingType; // "3aza" or "katbketab" when PENDING/BOOKED/BUFFER
         private String eventLabel;  // "عزاء" or "عقد قران"
         private String bookingCode;
     }

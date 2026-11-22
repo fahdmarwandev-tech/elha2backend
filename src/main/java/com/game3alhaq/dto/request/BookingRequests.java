@@ -53,6 +53,7 @@ public final class BookingRequests {
 
         private String notes;
 
+        @NotBlank(message = "Payment transfer receipt image is required")
         private String paymentReceiptImageUrl;
     }
 
@@ -111,5 +112,7 @@ public final class BookingRequests {
     public static class UpdateBookingStatusRequest {
         @NotBlank(message = "Status is required")
         private String status;
+
+        private String rejectionReason;
     }
 }

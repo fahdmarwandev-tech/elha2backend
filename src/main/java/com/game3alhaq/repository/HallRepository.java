@@ -1,7 +1,9 @@
 package com.game3alhaq.repository;
 
 import com.game3alhaq.entity.Hall;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
@@ -21,4 +23,8 @@ public interface HallRepository extends JpaRepository<Hall, Long> {
 
     @Query("SELECT h FROM Hall h LEFT JOIN FETCH h.mediaList WHERE h.id = :id")
     Optional<Hall> findByIdWithMedia(@Param("id") Long id);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT h FROM Hall h WHERE h.id = :id")
+    Optional<Hall> findByIdForUpdate(@Param("id") Long id);
 }

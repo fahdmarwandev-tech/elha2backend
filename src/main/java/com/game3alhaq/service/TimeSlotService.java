@@ -9,6 +9,8 @@ import com.game3alhaq.repository.BookingRepository;
 import com.game3alhaq.repository.HallBlackoutRepository;
 import com.game3alhaq.repository.HallRepository;
 import lombok.RequiredArgsConstructor;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -42,14 +44,25 @@ public class TimeSlotService {
         LocalDate endDate = startDate.withDayOfMonth(startDate.lengthOfMonth());
 
         List<Booking> bookings = bookingRepository.findActiveBookingsInDateRange(
-                hallId, startDate, endDate, OffsetDateTime.now());
+                hallId, startDate, endDate);
         List<HallBlackout> blackouts = blackoutRepository.findAllByHallIdAndBlackoutDateBetween(
                 hallId, startDate, endDate);
 
+        boolean includeAdminDetails = isCurrentCallerAdmin();
+
         List<DayAvailabilityResponse> days = buildDaysAvailability(
-                startDate, endDate, hall, bookings, blackouts);
+                startDate, endDate, hall, bookings, blackouts, includeAdminDetails);
 
         return buildAvailabilityResponse(hall, year, month, days);
+    }
+
+    private boolean isCurrentCallerAdmin() {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth == null || !auth.isAuthenticated() || auth.getAuthorities() == null) {
+            return false;
+        }
+        return auth.getAuthorities().stream()
+                .anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()) || "ADMIN".equals(a.getAuthority()));
     }
 
     private void validateMonth(int month) {
@@ -78,7 +91,7 @@ public class TimeSlotService {
 
     private List<DayAvailabilityResponse> buildDaysAvailability(
             LocalDate startDate, LocalDate endDate, Hall hall,
-            List<Booking> bookings, List<HallBlackout> blackouts) {
+            List<Booking> bookings, List<HallBlackout> blackouts, boolean includeAdminDetails) {
         Map<LocalDate, List<Booking>> bookingsByDate = groupBookingsByDate(bookings, startDate, endDate);
         Map<LocalDate, List<HallBlackout>> blackoutsByDate = blackouts.stream()
                 .collect(Collectors.groupingBy(HallBlackout::getBlackoutDate));
@@ -87,7 +100,7 @@ public class TimeSlotService {
         for (LocalDate date = startDate; !date.isAfter(endDate); date = date.plusDays(1)) {
             List<Booking> dayBookings = bookingsByDate.getOrDefault(date, List.of());
             List<HallBlackout> dayBlackouts = blackoutsByDate.getOrDefault(date, List.of());
-            dayList.add(buildSingleDayAvailability(date, hall, dayBookings, dayBlackouts));
+            dayList.add(buildSingleDayAvailability(date, hall, dayBookings, dayBlackouts, includeAdminDetails));
         }
         return dayList;
     }
@@ -115,6 +128,12 @@ public class TimeSlotService {
         return "3aza".equals(bt) || "aza".equals(bt) || bt.contains("عزاء");
     }
 
+    private boolean isPendingBooking(Booking b) {
+        if (b == null || b.getStatus() == null) return false;
+        String s = b.getStatus().trim().toUpperCase();
+        return "PENDING_APPROVAL".equals(s) || "PENDING_PAYMENT".equals(s) || "PENDING".equals(s);
+    }
+
     private LocalDate resolveBookingEndDate(Booking b) {
         LocalDate rawEnd = b.getEndDate();
         if (rawEnd == null || rawEnd.isEqual(b.getEventDate()) || rawEnd.isBefore(b.getEventDate())) {
@@ -128,10 +147,12 @@ public class TimeSlotService {
 
     private DayAvailabilityResponse buildSingleDayAvailability(
             LocalDate date, Hall hall,
-            List<Booking> dayBookings, List<HallBlackout> dayBlackouts) {
+            List<Booking> dayBookings, List<HallBlackout> dayBlackouts, boolean includeAdminDetails) {
         boolean isPastDate = date.isBefore(LocalDate.now());
-        List<HourSlotStatus> hourSlots = buildHourlySlots(hall, dayBookings, dayBlackouts, isPastDate);
-        List<DayReservationSummary> reservations = buildDayReservationSummaries(date, dayBookings);
+        List<HourSlotStatus> hourSlots = buildHourlySlots(hall, dayBookings, dayBlackouts, isPastDate, includeAdminDetails);
+        List<DayReservationSummary> reservations = includeAdminDetails
+                ? buildDayReservationSummaries(date, dayBookings)
+                : List.of();
         int availableCount = (int) hourSlots.stream()
                 .filter(slot -> "AVAILABLE".equals(slot.getStatus()))
                 .count();
@@ -187,7 +208,8 @@ public class TimeSlotService {
     }
 
     private List<HourSlotStatus> buildHourlySlots(
-            Hall hall, List<Booking> dayBookings, List<HallBlackout> dayBlackouts, boolean isPastDate) {
+            Hall hall, List<Booking> dayBookings, List<HallBlackout> dayBlackouts,
+            boolean isPastDate, boolean includeAdminDetails) {
         int open = hall.getOpenHour() != null ? hall.getOpenHour() : 0;
         int close = hall.getCloseHour() != null ? hall.getCloseHour() : 24;
         int buffer = hall.getBufferHours() != null ? hall.getBufferHours() : 1;
@@ -199,16 +221,21 @@ public class TimeSlotService {
             String bookingType = null;
             String eventLabel = null;
             String bookingCode = null;
+            String bookingStatus = null;
             if (matched != null) {
                 boolean isAza = isAzaBooking(matched);
                 bookingType = isAza ? "3aza" : "katbketab";
                 eventLabel = isAza ? "عزاء" : "عقد قران";
-                bookingCode = matched.getCode();
+                bookingStatus = matched.getStatus();
+                if (includeAdminDetails) {
+                    bookingCode = matched.getCode();
+                }
             }
             slots.add(HourSlotStatus.builder()
                     .hour(h)
                     .formattedHour(formatHour(h))
                     .status(status)
+                    .bookingStatus(bookingStatus)
                     .bookingType(bookingType)
                     .eventLabel(eventLabel)
                     .bookingCode(bookingCode)
@@ -240,8 +267,9 @@ public class TimeSlotService {
     private String determineHourStatus(
             int hour, int buffer,
             List<Booking> bookings, List<HallBlackout> blackouts) {
-        if (isHourBooked(hour, bookings)) {
-            return "BOOKED";
+        Booking directBooking = findDirectBookingForHour(hour, bookings);
+        if (directBooking != null) {
+            return isPendingBooking(directBooking) ? "PENDING" : "BOOKED";
         }
         if (isHourBuffer(hour, buffer, bookings)) {
             return "BUFFER";
@@ -252,11 +280,18 @@ public class TimeSlotService {
         return "AVAILABLE";
     }
 
-    private boolean isHourBooked(int hour, List<Booking> bookings) {
-        return bookings.stream().anyMatch(b ->
-                b.getStartHour() != null && b.getEndHour() != null
-                && hour >= b.getStartHour() && hour < b.getEndHour()
-        );
+    private Booking findDirectBookingForHour(int hour, List<Booking> bookings) {
+        Booking pendingMatch = null;
+        for (Booking b : bookings) {
+            if (b.getStartHour() != null && b.getEndHour() != null
+                    && hour >= b.getStartHour() && hour < b.getEndHour()) {
+                if (!isPendingBooking(b)) {
+                    return b;
+                }
+                pendingMatch = b;
+            }
+        }
+        return pendingMatch;
     }
 
     private boolean isHourBuffer(int hour, int buffer, List<Booking> bookings) {

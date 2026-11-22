@@ -1,5 +1,5 @@
 server:
-  port: ${SERVER_PORT:8080}
+  port: ${SERVER_PORT:8085}
 
 spring:
   application:
@@ -68,12 +68,6 @@ app:
 # CORS Configuration
 cors:
   allowed-origins: ${ALLOWED_ORIGINS:http://localhost:3000}
-
-# PayPal Configuration
-paypal:
-  client-id: ${PAYPAL_CLIENT_ID:}
-  client-secret: ${PAYPAL_CLIENT_SECRET:}
-  mode: ${PAYPAL_MODE:sandbox}
 
 # YouTube Configuration
 youtube:

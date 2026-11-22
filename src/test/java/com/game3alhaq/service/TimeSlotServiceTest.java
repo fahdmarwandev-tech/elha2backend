@@ -9,12 +9,16 @@ import com.game3alhaq.entity.HallBlackout;
 import com.game3alhaq.repository.BookingRepository;
 import com.game3alhaq.repository.HallBlackoutRepository;
 import com.game3alhaq.repository.HallRepository;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
@@ -45,6 +49,7 @@ class TimeSlotServiceTest {
 
     @BeforeEach
     void setUp() {
+        SecurityContextHolder.clearContext();
         testHall = Hall.builder()
                 .id(1L)
                 .name("قاعة المجلس العام")
@@ -54,6 +59,19 @@ class TimeSlotServiceTest {
                 .closeHour(24)
                 .hourlyRate(BigDecimal.valueOf(10.0))
                 .build();
+    }
+
+    @AfterEach
+    void tearDown() {
+        SecurityContextHolder.clearContext();
+    }
+
+    private void authenticateAsAdmin() {
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(
+                        "admin", null, List.of(new SimpleGrantedAuthority("ROLE_ADMIN"))
+                )
+        );
     }
 
     @Test
@@ -71,7 +89,7 @@ class TimeSlotServiceTest {
                 .build();
 
         when(hallRepository.findById(1L)).thenReturn(Optional.of(testHall));
-        when(bookingRepository.findActiveBookingsInDateRange(eq(1L), any(LocalDate.class), any(LocalDate.class), any(OffsetDateTime.class)))
+        when(bookingRepository.findActiveBookingsInDateRange(eq(1L), any(LocalDate.class), any(LocalDate.class)))
                 .thenReturn(List.of(booking));
         when(blackoutRepository.findAllByHallIdAndBlackoutDateBetween(eq(1L), any(LocalDate.class), any(LocalDate.class)))
                 .thenReturn(List.of());
@@ -87,6 +105,8 @@ class TimeSlotServiceTest {
                 .orElseThrow();
 
         assertEquals("PARTIALLY_BOOKED", day15.getStatus());
+        // Public callers should not receive customer PII in reservations
+        assertTrue(day15.getReservations().isEmpty());
 
         assertSlotStatus(day15, 14, "AVAILABLE");
         assertSlotStatus(day15, 15, "BUFFER");
@@ -94,6 +114,45 @@ class TimeSlotServiceTest {
         assertSlotStatus(day15, 17, "BOOKED");
         assertSlotStatus(day15, 18, "BUFFER");
         assertSlotStatus(day15, 19, "AVAILABLE");
+    }
+
+    @Test
+    void testPendingApprovalBookingMarksSlotsAsPendingAndLocksBuffer() {
+        authenticateAsAdmin();
+        int futureYear = LocalDate.now().plusYears(1).getYear();
+        LocalDate eventDate = LocalDate.of(futureYear, 11, 18);
+        Booking pendingBooking = Booking.builder()
+                .id(15L)
+                .code("DAR-PEND01")
+                .fullName("خالد المعولي")
+                .hall(testHall)
+                .bookingType("katbketab")
+                .eventDate(eventDate)
+                .startHour(18)
+                .endHour(20)
+                .status("PENDING_APPROVAL")
+                .build();
+
+        when(hallRepository.findById(1L)).thenReturn(Optional.of(testHall));
+        when(bookingRepository.findActiveBookingsInDateRange(eq(1L), any(LocalDate.class), any(LocalDate.class)))
+                .thenReturn(List.of(pendingBooking));
+        when(blackoutRepository.findAllByHallIdAndBlackoutDateBetween(eq(1L), any(LocalDate.class), any(LocalDate.class)))
+                .thenReturn(List.of());
+
+        HourlyAvailabilityResponse response = timeSlotService.getMonthlyAvailability(1L, futureYear, 11);
+
+        DayAvailabilityResponse day18 = response.getDays().stream()
+                .filter(d -> d.getDayNumber() == 18)
+                .findFirst()
+                .orElseThrow();
+
+        assertEquals("PARTIALLY_BOOKED", day18.getStatus());
+        assertSlotStatus(day18, 17, "BUFFER");
+        assertSlotStatus(day18, 18, "PENDING");
+        assertSlotStatus(day18, 19, "PENDING");
+        assertSlotStatus(day18, 20, "BUFFER");
+        assertEquals(1, day18.getReservations().size());
+        assertEquals("PENDING_APPROVAL", day18.getReservations().get(0).getStatus());
     }
 
     @Test
@@ -110,7 +169,7 @@ class TimeSlotServiceTest {
                 .build();
 
         when(hallRepository.findById(1L)).thenReturn(Optional.of(testHall));
-        when(bookingRepository.findActiveBookingsInDateRange(eq(1L), any(LocalDate.class), any(LocalDate.class), any(OffsetDateTime.class)))
+        when(bookingRepository.findActiveBookingsInDateRange(eq(1L), any(LocalDate.class), any(LocalDate.class)))
                 .thenReturn(List.of());
         when(blackoutRepository.findAllByHallIdAndBlackoutDateBetween(eq(1L), any(LocalDate.class), any(LocalDate.class)))
                 .thenReturn(List.of(blackout));
@@ -130,6 +189,7 @@ class TimeSlotServiceTest {
 
     @Test
     void testThreeDayAzaBookingMarksAllThreeDays() {
+        authenticateAsAdmin();
         testHall.setOpenHour(0);
         testHall.setCloseHour(24);
         int futureYear = LocalDate.now().plusYears(1).getYear();
@@ -149,7 +209,7 @@ class TimeSlotServiceTest {
                 .build();
 
         when(hallRepository.findById(1L)).thenReturn(Optional.of(testHall));
-        when(bookingRepository.findActiveBookingsInDateRange(eq(1L), any(LocalDate.class), any(LocalDate.class), any(OffsetDateTime.class)))
+        when(bookingRepository.findActiveBookingsInDateRange(eq(1L), any(LocalDate.class), any(LocalDate.class)))
                 .thenReturn(List.of(azaBooking));
         when(blackoutRepository.findAllByHallIdAndBlackoutDateBetween(eq(1L), any(LocalDate.class), any(LocalDate.class)))
                 .thenReturn(List.of());

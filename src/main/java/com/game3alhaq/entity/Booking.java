@@ -89,20 +89,17 @@ public class Booking {
 
     @Column(name = "status", nullable = false, length = 50)
     @Builder.Default
-    private String status = "PENDING_PAYMENT";
+    private String status = "PENDING_APPROVAL";
 
     @Column(name = "order_status", length = 50)
     @Builder.Default
-    private String orderStatus = "PENDING_PAYMENT";
+    private String orderStatus = "PENDING_APPROVAL";
 
     @Column(name = "payment_receipt_image_url", columnDefinition = "TEXT")
     private String paymentReceiptImageUrl;
 
     @Column(name = "payment_expires_at")
     private OffsetDateTime paymentExpiresAt;
-
-    @OneToOne(mappedBy = "booking", cascade = CascadeType.ALL, fetch = FetchType.LAZY)
-    private Payment payment;
 
     @CreationTimestamp
     @Column(name = "created_at", updatable = false)

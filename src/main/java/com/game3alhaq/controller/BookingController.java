@@ -27,20 +27,20 @@ import java.util.Map;
 @RestController
 @RequestMapping("/api/v1/bookings")
 @RequiredArgsConstructor
-@Tag(name = "Bookings", description = "Endpoints for hall reservations, vouchers, and admin management")
+@Tag(name = "Bookings", description = "Endpoints for hall reservations, transfer receipts, and admin approval management")
 public class BookingController {
 
     private final BookingService bookingService;
 
     @PostMapping
-    @Operation(summary = "Initiate public hall reservation and PayPal checkout")
+    @Operation(summary = "Submit a public hall reservation with transfer proof screenshot (status: PENDING_APPROVAL)")
     public ResponseEntity<BookingInitiationResponse> createBooking(
             @Valid @RequestBody CreateBookingRequest request) {
         return ResponseEntity.status(HttpStatus.CREATED).body(bookingService.createBooking(request));
     }
 
     @PostMapping(value = "/upload-receipt", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
-    @Operation(summary = "Upload payment receipt image file (Public/User)")
+    @Operation(summary = "Upload payment transfer screenshot proof (Public/User)")
     public ResponseEntity<Map<String, String>> uploadReceipt(
             @RequestParam("file") MultipartFile file) throws IOException {
         String receiptUrl = bookingService.saveReceiptFile(file);
@@ -52,7 +52,8 @@ public class BookingController {
     }
 
     @PostMapping(value = "/{id}/receipt", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
-    @Operation(summary = "Upload and attach payment receipt image to a booking by ID")
+    @PreAuthorize("hasRole('ADMIN')")
+    @Operation(summary = "Attach or replace payment receipt image on a booking by ID (Admin only)")
     public ResponseEntity<BookingResponse> uploadBookingReceipt(
             @PathVariable Long id,
             @RequestParam("file") MultipartFile file) throws IOException {
@@ -60,7 +61,8 @@ public class BookingController {
     }
 
     @PostMapping(value = "/code/{code}/receipt", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
-    @Operation(summary = "Upload and attach payment receipt image to a booking by Code")
+    @PreAuthorize("hasRole('ADMIN')")
+    @Operation(summary = "Attach or replace payment receipt image on a booking by Code (Admin only)")
     public ResponseEntity<BookingResponse> uploadBookingReceiptByCode(
             @PathVariable String code,
             @RequestParam("file") MultipartFile file) throws IOException {
@@ -106,15 +108,22 @@ public class BookingController {
 
     @RequestMapping(value = "/{id}/status", method = {RequestMethod.PATCH, RequestMethod.PUT})
     @PreAuthorize("hasRole('ADMIN')")
-    @Operation(summary = "Update booking status (Admin only)")
+    @Operation(summary = "Confirm, reject, complete, or cancel a booking (Admin only)")
     public ResponseEntity<BookingResponse> updateBookingStatus(
             @PathVariable Long id,
             @RequestParam(required = false) String status,
-            @Valid @RequestBody(required = false) UpdateBookingStatusRequest request) {
+            @RequestBody(required = false) UpdateBookingStatusRequest request) {
         String finalStatus = (status != null && !status.isBlank())
                 ? status
                 : (request != null ? request.getStatus() : null);
-        UpdateBookingStatusRequest req = UpdateBookingStatusRequest.builder().status(finalStatus).build();
+        if (finalStatus == null || finalStatus.isBlank()) {
+            throw new IllegalArgumentException("Status is required");
+        }
+        String rejectionReason = request != null ? request.getRejectionReason() : null;
+        UpdateBookingStatusRequest req = UpdateBookingStatusRequest.builder()
+                .status(finalStatus.trim())
+                .rejectionReason(rejectionReason)
+                .build();
         return ResponseEntity.ok(bookingService.updateBookingStatus(id, req));
     }
 

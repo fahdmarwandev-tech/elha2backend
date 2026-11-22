@@ -45,10 +45,6 @@ public final class BookingResponses {
         private String status;
         private String orderStatus;
         private String paymentReceiptImageUrl;
-        private OffsetDateTime paymentExpiresAt;
-        private Long paymentId;
-        private String paypalOrderId;
-        private String paymentStatus;
         private OffsetDateTime createdAt;
     }
 
@@ -59,26 +55,5 @@ public final class BookingResponses {
     @Builder
     public static class BookingInitiationResponse {
         private BookingResponse booking;
-        private String paypalOrderId;
-        private String approvalUrl;
-    }
-
-    @Getter
-    @Setter
-    @NoArgsConstructor
-    @AllArgsConstructor
-    @Builder
-    public static class PaymentResponse {
-        private Long id;
-        private Long bookingId;
-        private String provider;
-        private String paypalOrderId;
-        private String paypalCaptureId;
-        private String payerEmail;
-        private BigDecimal amount;
-        private String currency;
-        private String status;
-        private OffsetDateTime paidAt;
-        private OffsetDateTime createdAt;
     }
 }

@@ -16,12 +16,13 @@ import com.game3alhaq.repository.UserRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
@@ -44,6 +45,18 @@ public class BookingService {
     public static final int MAGHRIB_CUTOFF_HOUR = 18;
     public static final int AZA_DAYS_COUNT = 3;
 
+    private static final Set<String> ALLOWED_RECEIPT_MIME_TYPES = Set.of(
+            "image/jpeg", "image/jpg", "image/png", "image/webp"
+    );
+
+    private static final Set<String> LOCKING_STATUSES = Set.of(
+            "PENDING_APPROVAL", "CONFIRMED", "APPROVED", "COMPLETED"
+    );
+
+    private static final Set<String> ALLOWED_STATUSES = Set.of(
+            "PENDING_APPROVAL", "CONFIRMED", "REJECTED", "COMPLETED", "CANCELLED"
+    );
+
     @Value("${app.upload.dir:uploads}")
     private String uploadDir;
 
@@ -51,13 +64,16 @@ public class BookingService {
     private final HallRepository hallRepository;
     private final HallBlackoutRepository blackoutRepository;
     private final UserRepository userRepository;
-    private final PaymentService paymentService;
     private final MailService mailService;
     private final BookingMapper bookingMapper;
 
     @Transactional
     public BookingInitiationResponse createBooking(CreateBookingRequest req) {
-        Hall hall = getActiveHall(req.getHallId());
+        if (req.getPaymentReceiptImageUrl() == null || req.getPaymentReceiptImageUrl().isBlank()) {
+            throw new IllegalArgumentException("يرجى إرفاق صورة إيصال التحويل البنكي لإرسال طلب الحجز");
+        }
+
+        Hall hall = getActiveHallForUpdate(req.getHallId());
         validateTiming(hall, req.getBookingType(), req.getStartHour(), req.getEndHour());
         int effectiveStartHour = isAzaBooking(req.getBookingType()) ? DHUHR_START_HOUR : req.getStartHour();
         int effectiveEndHour = isAzaBooking(req.getBookingType()) ? MAGHRIB_CUTOFF_HOUR : req.getEndHour();
@@ -65,30 +81,29 @@ public class BookingService {
         req.setEndHour(effectiveEndHour);
         int daysCount = resolveDaysCount(req.getBookingType());
         LocalDate endDate = req.getEventDate().plusDays(daysCount - 1L);
-        validateDateRangeAvailability(hall, req.getEventDate(), endDate, effectiveStartHour, effectiveEndHour);
+        validateDateRangeAvailability(hall, req.getEventDate(), endDate, effectiveStartHour, effectiveEndHour, null);
+
         User user = resolveCurrentUser();
         Booking booking = initBookingFromRequest(hall, user, req, daysCount, endDate);
-
-        boolean hasReceipt = req.getPaymentReceiptImageUrl() != null && !req.getPaymentReceiptImageUrl().isBlank();
-        if (hasReceipt) {
-            booking.setPaymentReceiptImageUrl(req.getPaymentReceiptImageUrl().trim());
-        }
+        booking.setPaymentReceiptImageUrl(req.getPaymentReceiptImageUrl().trim());
         booking.setStatus("PENDING_APPROVAL");
         booking.setOrderStatus("PENDING_APPROVAL");
         booking.setPaymentExpiresAt(null);
 
         Booking saved = bookingRepository.save(booking);
 
+        MailService.BookingMailPayload mailPayload = MailService.BookingMailPayload.from(saved, hall.getName());
+        runAfterCommit(() -> mailService.sendNewPendingBookingAlertToStaff(mailPayload));
+
         return new BookingInitiationResponse(
-                enrichBookingResponse(saved, bookingMapper.toResponse(saved)),
-                null,
-                null);
+                enrichBookingResponse(saved, bookingMapper.toResponse(saved))
+        );
     }
 
     @Transactional
     @PreAuthorize("hasRole('ADMIN')")
     public BookingResponse adminCreateBooking(AdminCreateBookingRequest req) {
-        Hall hall = getActiveHall(req.getHallId());
+        Hall hall = getActiveHallForUpdate(req.getHallId());
         validateTiming(hall, req.getBookingType(), req.getStartHour(), req.getEndHour());
         int effectiveStartHour = isAzaBooking(req.getBookingType()) ? DHUHR_START_HOUR : req.getStartHour();
         int effectiveEndHour = isAzaBooking(req.getBookingType()) ? MAGHRIB_CUTOFF_HOUR : req.getEndHour();
@@ -96,27 +111,26 @@ public class BookingService {
         req.setEndHour(effectiveEndHour);
         int daysCount = resolveDaysCount(req.getBookingType());
         LocalDate endDate = req.getEventDate().plusDays(daysCount - 1L);
-        validateDateRangeAvailability(hall, req.getEventDate(), endDate, effectiveStartHour, effectiveEndHour);
+        validateDateRangeAvailability(hall, req.getEventDate(), endDate, effectiveStartHour, effectiveEndHour, null);
         Booking booking = initBookingFromAdmin(hall, req, daysCount, endDate);
 
-        boolean skip = Boolean.TRUE.equals(req.getSkipPayment());
-        String initialStatus = skip ? "CONFIRMED" : "PENDING_PAYMENT";
+        boolean confirmDirectly = !Boolean.FALSE.equals(req.getSkipPayment());
+        String initialStatus = confirmDirectly ? "CONFIRMED" : "PENDING_APPROVAL";
         if (req.getPaymentReceiptImageUrl() != null && !req.getPaymentReceiptImageUrl().isBlank()) {
             booking.setPaymentReceiptImageUrl(req.getPaymentReceiptImageUrl().trim());
-            initialStatus = "PENDING_APPROVAL";
         }
         booking.setStatus(initialStatus);
         booking.setOrderStatus(initialStatus);
-        booking.setPaymentExpiresAt(skip || "PENDING_APPROVAL".equals(initialStatus) ? null : OffsetDateTime.now().plusMinutes(15));
-        Booking saved = bookingRepository.save(booking);
-        handleAdminPayment(saved, skip);
-        return enrichBookingResponse(saved, bookingMapper.toResponse(saved));
-    }
+        booking.setPaymentExpiresAt(null);
 
-    private void handleAdminPayment(Booking saved, boolean skip) {
-        if (skip || "CONFIRMED".equals(saved.getStatus())) {
-            mailService.sendBookingConfirmation(saved);
+        Booking saved = bookingRepository.save(booking);
+        MailService.BookingMailPayload mailPayload = MailService.BookingMailPayload.from(saved, hall.getName());
+        if ("CONFIRMED".equals(saved.getStatus())) {
+            runAfterCommit(() -> mailService.sendBookingConfirmation(mailPayload));
+        } else {
+            runAfterCommit(() -> mailService.sendNewPendingBookingAlertToStaff(mailPayload));
         }
+        return enrichBookingResponse(saved, bookingMapper.toResponse(saved));
     }
 
     @Transactional(readOnly = true)
@@ -155,68 +169,101 @@ public class BookingService {
     @Transactional
     @PreAuthorize("hasRole('ADMIN')")
     public BookingResponse updateBookingStatus(Long id, UpdateBookingStatusRequest req) {
-        Booking booking = bookingRepository.findById(id)
+        if (req == null || req.getStatus() == null || req.getStatus().isBlank()) {
+            throw new IllegalArgumentException("Status is required");
+        }
+        Booking booking = bookingRepository.findByIdWithDetails(id)
+                .or(() -> bookingRepository.findById(id))
                 .orElseThrow(() -> new ResourceNotFoundException("Booking", "id", id));
-        String newStatus = req.getStatus().toUpperCase();
+
+        String previousStatus = booking.getStatus() != null ? booking.getStatus().toUpperCase() : "";
+        String newStatus = normalizeStatus(req.getStatus());
         validateStatusTransition(newStatus);
+
+        // If moving from an unlocked status (REJECTED/CANCELLED/EXPIRED) back into a locking status,
+        // lock the hall row and verify the slot has not been reserved by another booking in the meantime.
+        boolean wasLocked = LOCKING_STATUSES.contains(previousStatus);
+        boolean willLock = LOCKING_STATUSES.contains(newStatus);
+        if (!wasLocked && willLock && booking.getHall() != null && booking.getEventDate() != null) {
+            Hall hall = getActiveHallForUpdate(booking.getHall().getId());
+            LocalDate start = booking.getEventDate();
+            LocalDate end = booking.getEndDate() != null && !booking.getEndDate().isBefore(start)
+                    ? booking.getEndDate()
+                    : (isAzaBooking(booking.getBookingType()) ? start.plusDays(AZA_DAYS_COUNT - 1L) : start);
+            validateDateRangeAvailabilityExcludingPastCheck(
+                    hall, start, end, booking.getStartHour(), booking.getEndHour(), booking.getId());
+        }
+
         booking.setStatus(newStatus);
         booking.setOrderStatus(newStatus);
         Booking saved = bookingRepository.save(booking);
-        if ("CONFIRMED".equals(newStatus) || "APPROVED".equals(newStatus)) {
-            try {
-                mailService.sendBookingConfirmation(saved);
-            } catch (Exception ex) {
-                log.warn("Could not send confirmation email for booking {}: {}", saved.getCode(), ex.getMessage());
-            }
+
+        String hallName = saved.getHall() != null ? saved.getHall().getName() : "قاعة المجلس العام";
+        MailService.BookingMailPayload mailPayload = MailService.BookingMailPayload.from(saved, hallName);
+
+        if ("CONFIRMED".equals(newStatus) && !"CONFIRMED".equals(previousStatus)) {
+            runAfterCommit(() -> mailService.sendBookingConfirmation(mailPayload));
+        } else if ("REJECTED".equals(newStatus) && !"REJECTED".equals(previousStatus)) {
+            String reason = req.getRejectionReason();
+            runAfterCommit(() -> mailService.sendBookingRejection(mailPayload, reason));
         }
+
         return enrichBookingResponse(saved, bookingMapper.toResponse(saved));
     }
 
     @Transactional
+    @PreAuthorize("hasRole('ADMIN')")
     public BookingResponse uploadPaymentReceipt(Long bookingId, MultipartFile file) throws IOException {
-        Booking booking = bookingRepository.findById(bookingId)
+        Booking booking = bookingRepository.findByIdWithDetails(bookingId)
+                .or(() -> bookingRepository.findById(bookingId))
                 .orElseThrow(() -> new ResourceNotFoundException("Booking", "id", bookingId));
         return processReceiptUpload(booking, file);
     }
 
     @Transactional
+    @PreAuthorize("hasRole('ADMIN')")
     public BookingResponse uploadPaymentReceiptByCode(String code, MultipartFile file) throws IOException {
-        Booking booking = bookingRepository.findByCode(code)
+        Booking booking = bookingRepository.findByCodeWithDetails(code)
+                .or(() -> bookingRepository.findByCode(code))
                 .orElseThrow(() -> new ResourceNotFoundException("Booking", "code", code));
         return processReceiptUpload(booking, file);
     }
 
     public String saveReceiptFile(MultipartFile file) throws IOException {
-        validateReceiptFile(file);
+        String safeMimeType = validateReceiptFile(file);
+        String ext = extensionForMimeType(safeMimeType);
         try {
             Path receiptsDir = Paths.get(uploadDir, "receipts").toAbsolutePath().normalize();
             Files.createDirectories(receiptsDir);
-            String ext = getFileExtension(file.getOriginalFilename());
             String filename = "receipt_" + System.currentTimeMillis() + "_" + UUID.randomUUID().toString().substring(0, 8) + ext;
-            Path targetPath = receiptsDir.resolve(filename);
+            Path targetPath = receiptsDir.resolve(filename).normalize();
+            if (!targetPath.startsWith(receiptsDir)) {
+                throw new IllegalArgumentException("Invalid receipt file path");
+            }
             Files.copy(file.getInputStream(), targetPath, StandardCopyOption.REPLACE_EXISTING);
             return "/uploads/receipts/" + filename;
+        } catch (IllegalArgumentException ex) {
+            throw ex;
         } catch (Exception ex) {
             log.warn("Filesystem write unavailable for receipt ({}), encoding as Base64 data URL", ex.getMessage());
-            String mimeType = (file.getContentType() != null && file.getContentType().startsWith("image/"))
-                    ? file.getContentType()
-                    : "image/png";
             String base64 = Base64.getEncoder().encodeToString(file.getBytes());
-            return "data:" + mimeType + ";base64," + base64;
+            return "data:" + safeMimeType + ";base64," + base64;
         }
     }
 
     private BookingResponse processReceiptUpload(Booking booking, MultipartFile file) throws IOException {
         String receiptUrl = saveReceiptFile(file);
         booking.setPaymentReceiptImageUrl(receiptUrl);
-        booking.setStatus("PENDING_APPROVAL");
-        booking.setOrderStatus("PENDING_APPROVAL");
+        if (booking.getStatus() == null || "PENDING_PAYMENT".equalsIgnoreCase(booking.getStatus())) {
+            booking.setStatus("PENDING_APPROVAL");
+            booking.setOrderStatus("PENDING_APPROVAL");
+        }
         booking.setPaymentExpiresAt(null);
         Booking saved = bookingRepository.save(booking);
         return enrichBookingResponse(saved, bookingMapper.toResponse(saved));
     }
 
-    private void validateReceiptFile(MultipartFile file) {
+    private String validateReceiptFile(MultipartFile file) {
         if (file == null || file.isEmpty()) {
             throw new IllegalArgumentException("الملف المرفق فارغ");
         }
@@ -224,16 +271,22 @@ public class BookingService {
             throw new IllegalArgumentException("حجم الصورة يجب ألا يتجاوز 10 ميجابايت");
         }
         String contentType = file.getContentType();
-        if (contentType != null && !contentType.startsWith("image/")) {
+        if (contentType == null) {
             throw new IllegalArgumentException("نوع الملف المرفق يجب أن يكون صورة (PNG, JPG, JPEG, WEBP)");
         }
+        String normalizedMime = contentType.trim().toLowerCase(Locale.ROOT);
+        if (!ALLOWED_RECEIPT_MIME_TYPES.contains(normalizedMime)) {
+            throw new IllegalArgumentException("نوع الملف المرفق يجب أن يكون صورة (PNG, JPG, JPEG, WEBP)");
+        }
+        return "image/jpg".equals(normalizedMime) ? "image/jpeg" : normalizedMime;
     }
 
-    private String getFileExtension(String filename) {
-        if (filename == null || !filename.contains(".")) {
-            return ".jpg";
-        }
-        return filename.substring(filename.lastIndexOf("."));
+    private String extensionForMimeType(String mimeType) {
+        return switch (mimeType) {
+            case "image/png" -> ".png";
+            case "image/webp" -> ".webp";
+            default -> ".jpg";
+        };
     }
 
     @Transactional
@@ -244,17 +297,30 @@ public class BookingService {
         bookingRepository.delete(booking);
     }
 
-    @Scheduled(fixedRate = 300000)
-    @Transactional
-    public void cleanupExpiredBookings() {
-        int count = bookingRepository.markExpiredBookings(OffsetDateTime.now());
-        if (count > 0) {
-            log.info("Expired bookings cleanup: marked {} bookings as EXPIRED", count);
+    private void runAfterCommit(Runnable action) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    try {
+                        action.run();
+                    } catch (Exception ex) {
+                        log.warn("Post-commit action failed: {}", ex.getMessage());
+                    }
+                }
+            });
+        } else {
+            try {
+                action.run();
+            } catch (Exception ex) {
+                log.warn("Notification dispatch failed: {}", ex.getMessage());
+            }
         }
     }
 
-    private Hall getActiveHall(Long hallId) {
-        Hall hall = hallRepository.findById(hallId)
+    private Hall getActiveHallForUpdate(Long hallId) {
+        Hall hall = hallRepository.findByIdForUpdate(hallId)
+                .or(() -> hallRepository.findById(hallId))
                 .orElseThrow(() -> new ResourceNotFoundException("Hall", "id", hallId));
         if (Boolean.FALSE.equals(hall.getIsActive())) {
             throw new IllegalArgumentException("Hall is currently inactive for reservations");
@@ -295,13 +361,18 @@ public class BookingService {
     }
 
     private void validateDateRangeAvailability(
-            Hall hall, LocalDate startDate, LocalDate endDate, int startHour, int endHour) {
+            Hall hall, LocalDate startDate, LocalDate endDate, int startHour, int endHour, Long excludeBookingId) {
         if (startDate != null && startDate.isBefore(LocalDate.now())) {
             throw new IllegalArgumentException("لا يمكن الحجز في تاريخ فائت (" + startDate + ")");
         }
+        validateDateRangeAvailabilityExcludingPastCheck(hall, startDate, endDate, startHour, endHour, excludeBookingId);
+    }
+
+    private void validateDateRangeAvailabilityExcludingPastCheck(
+            Hall hall, LocalDate startDate, LocalDate endDate, int startHour, int endHour, Long excludeBookingId) {
         for (LocalDate date = startDate; !date.isAfter(endDate); date = date.plusDays(1)) {
             validateBlackouts(hall, date, startHour, endHour);
-            validateConflictsWithBuffer(hall, date, startHour, endHour);
+            validateConflictsWithBuffer(hall, date, startHour, endHour, excludeBookingId);
         }
     }
 
@@ -318,11 +389,15 @@ public class BookingService {
         }
     }
 
-    private void validateConflictsWithBuffer(Hall hall, LocalDate date, int startHour, int endHour) {
-        List<Booking> conflicts = bookingRepository.findConflictingBookingsWithBuffer(
-                hall.getId(), date, startHour, endHour, hall.getBufferHours(), OffsetDateTime.now());
+    private void validateConflictsWithBuffer(Hall hall, LocalDate date, int startHour, int endHour, Long excludeBookingId) {
+        int buffer = hall.getBufferHours() != null ? hall.getBufferHours() : 1;
+        List<Booking> conflicts = excludeBookingId != null
+                ? bookingRepository.findConflictingBookingsWithBufferExcluding(
+                        hall.getId(), excludeBookingId, date, startHour, endHour, buffer)
+                : bookingRepository.findConflictingBookingsWithBuffer(
+                        hall.getId(), date, startHour, endHour, buffer);
         if (!conflicts.isEmpty()) {
-            throw new BookingConflictException("الوقت المحدد يتعارض مع حجز قائم أو فترة التجهيز الإلزامية في تاريخ " + date);
+            throw new BookingConflictException("الوقت المحدد محجوز أو قيد المراجعة بالفعل أو يتعارض مع فترة التجهيز الإلزامية في تاريخ " + date);
         }
     }
 
@@ -372,12 +447,16 @@ public class BookingService {
                 .or(() -> userRepository.findByEmail(name)).orElse(null);
     }
 
+    private String normalizeStatus(String status) {
+        String upper = status.trim().toUpperCase(Locale.ROOT);
+        if ("APPROVED".equals(upper)) {
+            return "CONFIRMED";
+        }
+        return upper;
+    }
+
     private void validateStatusTransition(String status) {
-        List<String> allowed = List.of(
-                "PENDING_PAYMENT", "PENDING_APPROVAL", "PENDING_CONFIRMATION",
-                "CONFIRMED", "APPROVED", "COMPLETED", "CANCELLED", "REJECTED", "EXPIRED"
-        );
-        if (!allowed.contains(status)) {
+        if (!ALLOWED_STATUSES.contains(status)) {
             throw new IllegalArgumentException("Invalid booking status: " + status);
         }
     }
