@@ -87,17 +87,26 @@ public class VideoService {
     public VideoResponse uploadLocalVideo(MultipartFile file, String title, String description,
                                           String category, String categoryName, String duration,
                                           String viewsCount, Boolean isFeatured) throws IOException {
+        return uploadLocalVideo(file, null, title, description, category, categoryName, duration, viewsCount, isFeatured);
+    }
+
+    @Transactional
+    public VideoResponse uploadLocalVideo(MultipartFile file, MultipartFile thumbnail, String title, String description,
+                                          String category, String categoryName, String duration,
+                                          String viewsCount, Boolean isFeatured) throws IOException {
         validateUploadedFile(file);
         Path targetDir = resolveUploadDirectory();
         String safeName = generateSafeFilename(file.getOriginalFilename());
         Path targetPath = targetDir.resolve(safeName);
         Files.copy(file.getInputStream(), targetPath, StandardCopyOption.REPLACE_EXISTING);
 
+        String thumbnailUrl = saveThumbnailIfPresent(thumbnail);
+
         boolean featured = Boolean.TRUE.equals(isFeatured);
         if (featured) {
             videoRepository.clearFeaturedVideos();
         }
-        Video video = buildLocalVideoEntity(file, safeName, targetPath, title, description,
+        Video video = buildLocalVideoEntity(file, safeName, targetPath, thumbnailUrl, title, description,
                 category, categoryName, duration, viewsCount, featured);
         Video saved = videoRepository.save(video);
         return videoMapper.toResponse(saved);
@@ -318,7 +327,35 @@ public class VideoService {
         return UUID.randomUUID().toString().substring(0, 8) + "_" + System.currentTimeMillis() + ext;
     }
 
-    private Video buildLocalVideoEntity(MultipartFile file, String safeName, Path targetPath,
+    private String saveThumbnailIfPresent(MultipartFile thumbnail) {
+        if (thumbnail == null || thumbnail.isEmpty()) {
+            return null;
+        }
+        String contentType = thumbnail.getContentType();
+        if (contentType != null && !contentType.startsWith("image/")) {
+            log.warn("Ignoring non-image thumbnail with content type: {}", contentType);
+            return null;
+        }
+        try {
+            Path thumbDir = Paths.get(uploadDir, "thumbnails");
+            if (!Files.exists(thumbDir)) {
+                Files.createDirectories(thumbDir);
+            }
+            String orig = thumbnail.getOriginalFilename() != null ? thumbnail.getOriginalFilename().toLowerCase() : "";
+            String ext = ".jpg";
+            if (orig.endsWith(".png")) ext = ".png";
+            else if (orig.endsWith(".webp")) ext = ".webp";
+            String safeThumbName = UUID.randomUUID().toString().substring(0, 8) + "_" + System.currentTimeMillis() + ext;
+            Path thumbPath = thumbDir.resolve(safeThumbName);
+            Files.copy(thumbnail.getInputStream(), thumbPath, StandardCopyOption.REPLACE_EXISTING);
+            return "/uploads/thumbnails/" + safeThumbName;
+        } catch (Exception ex) {
+            log.warn("Could not save video thumbnail: {}", ex.getMessage());
+            return null;
+        }
+    }
+
+    private Video buildLocalVideoEntity(MultipartFile file, String safeName, Path targetPath, String customPoster,
                                         String title, String desc, String cat, String catName,
                                         String duration, String views, boolean featured) {
         String finalTitle = resolveLocalTitle(title, file.getOriginalFilename());
@@ -334,6 +371,7 @@ public class VideoService {
                 .categoryName(catName != null && !catName.isBlank() ? catName : "دروس ومواعظ")
                 .duration(finalDuration)
                 .viewsCount(views != null && !views.isBlank() ? views : "0")
+                .customPoster(customPoster)
                 .isFeatured(featured)
                 .build();
     }
@@ -354,16 +392,25 @@ public class VideoService {
     }
 
     private void deleteLocalPhysicalFile(Video video) {
-        if (!"LOCAL".equalsIgnoreCase(video.getVideoSourceType()) || video.getFileUrl() == null) {
-            return;
+        if ("LOCAL".equalsIgnoreCase(video.getVideoSourceType()) && video.getFileUrl() != null) {
+            try {
+                String filename = video.getFileUrl().replaceFirst(".*/", "");
+                Path filePath = Paths.get(uploadDir, "videos", filename);
+                Files.deleteIfExists(filePath);
+                log.info("Deleted local video file: {}", filePath);
+            } catch (Exception ex) {
+                log.warn("Could not delete physical video file: {}", ex.getMessage());
+            }
         }
-        try {
-            String filename = video.getFileUrl().replaceFirst(".*/", "");
-            Path filePath = Paths.get(uploadDir, "videos", filename);
-            Files.deleteIfExists(filePath);
-            log.info("Deleted local video file: {}", filePath);
-        } catch (Exception ex) {
-            log.warn("Could not delete physical video file: {}", ex.getMessage());
+        if (video.getCustomPoster() != null && video.getCustomPoster().startsWith("/uploads/thumbnails/")) {
+            try {
+                String thumbFilename = video.getCustomPoster().replaceFirst(".*/", "");
+                Path thumbPath = Paths.get(uploadDir, "thumbnails", thumbFilename);
+                Files.deleteIfExists(thumbPath);
+                log.info("Deleted local video thumbnail: {}", thumbPath);
+            } catch (Exception ex) {
+                log.warn("Could not delete physical thumbnail file: {}", ex.getMessage());
+            }
         }
     }
 

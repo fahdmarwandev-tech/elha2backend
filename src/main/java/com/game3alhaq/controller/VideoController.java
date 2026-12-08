@@ -50,6 +50,7 @@ public class VideoController {
     @Operation(summary = "Upload a direct video file from computer (Admin)")
     public ResponseEntity<VideoResponse> uploadVideo(
             @RequestParam("file") MultipartFile file,
+            @RequestParam(value = "thumbnail", required = false) MultipartFile thumbnail,
             @RequestParam(value = "title", required = false) String title,
             @RequestParam(value = "description", required = false) String description,
             @RequestParam(value = "category", required = false) String category,
@@ -58,7 +59,7 @@ public class VideoController {
             @RequestParam(value = "viewsCount", required = false) String viewsCount,
             @RequestParam(value = "isFeatured", required = false) Boolean isFeatured) throws IOException {
         VideoResponse response = videoService.uploadLocalVideo(
-                file, title, description, category, categoryName, duration, viewsCount, isFeatured);
+                file, thumbnail, title, description, category, categoryName, duration, viewsCount, isFeatured);
         return ResponseEntity.status(HttpStatus.CREATED).body(response);
     }
 
